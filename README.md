@@ -45,6 +45,13 @@ the camera unplugged and survives a replug. `group_add: [video]` is required:
 the nodes are `root:video 0660`, and without it the camera is visible and
 unopenable. Watchtower picks the image up under `scope=nick`.
 
+**Nothing on this host persists.** `/data` is a 64 MB tmpfs. The only file the
+container ever writes is the 4K view-test JPEG, and its job is to be fetched:
+`camera-viewer` pulls it over HTTP and stores it on `ryzen`, which is the one
+place images live. The newest three captures are kept so `/viewtest/latest.jpg`
+answers between tests; a restart clears the mount, and the viewer's gallery is
+unaffected because its copy was already made.
+
 Full design, measurements and the state of the view test:
 `projects/highway-traffic/camera-viewer-app.md` in the notes vault.
 

@@ -64,4 +64,3 @@ def test_ustreamer_argv_names_the_device_and_keeps_every_frame():
 def test_derived_directories():
     cfg = Config(data_dir=Path("/data"))
     assert cfg.viewtest_dir == Path("/data/viewtest")
-    assert cfg.shots_dir == Path("/data/shots")

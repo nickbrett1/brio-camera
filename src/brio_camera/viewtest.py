@@ -24,6 +24,10 @@ LOG = logging.getLogger(__name__)
 
 CAPTURE_TIMEOUT_S = 60
 SETTLE_TIMEOUT_S = 20
+# The capture lives on a 64 MB tmpfs and is copied to the viewer immediately, so
+# only the newest few are worth keeping: enough for `/viewtest/latest.jpg` and a
+# second look, not enough to fill the mount on a box that is never backed up.
+KEEP_VIEWTESTS = 3
 
 
 class ViewTestError(RuntimeError):
@@ -108,6 +112,7 @@ def capture_once(
 
     if not target.exists() or target.stat().st_size == 0:
         raise ViewTestError("v4l2-ctl reported success but wrote no frame")
+    _prune(out_dir)
     LOG.info("view test captured %s (%s bytes)", target, target.stat().st_size)
     return {
         "width": width,
@@ -118,6 +123,29 @@ def capture_once(
         "taken_at": now().isoformat(),
         "url": "/viewtest/latest.jpg",
     }
+
+
+def _prune(out_dir: Path, keep: int = KEEP_VIEWTESTS) -> list[Path]:
+    """Delete all but the newest `keep` captures. Never fatal.
+
+    A read-only or full mount must not turn a successful capture into an error:
+    the frame is already written and the caller is about to fetch it.
+    """
+    try:
+        files = sorted(out_dir.glob("viewtest-*.jpg"))
+    except OSError as exc:
+        LOG.warning("cannot list %s: %s", out_dir, exc)
+        return []
+    removed = []
+    for stale in files[:-keep] if keep > 0 else files:
+        try:
+            stale.unlink()
+            removed.append(stale)
+        except OSError as exc:
+            LOG.warning("cannot remove %s: %s", stale, exc)
+    if removed:
+        LOG.info("pruned %s old view test(s), keeping the newest %s", len(removed), keep)
+    return removed
 
 
 def _restore(run: Runner, cfg: Config) -> None:

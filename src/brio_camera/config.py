@@ -92,9 +92,6 @@ class Config:
     def viewtest_dir(self) -> Path:
         return self.data_dir / "viewtest"
 
-    @property
-    def shots_dir(self) -> Path:
-        return self.data_dir / "shots"
 
     def ustreamer_argv(self) -> list[str]:
         """The ustreamer command line, with every load-bearing flag named.

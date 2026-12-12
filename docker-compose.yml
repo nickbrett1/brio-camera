@@ -21,7 +21,14 @@ services:
     # node does not, because the mapping is resolved once at create time.
     volumes:
       - /dev:/dev
-      - /srv/docker/brio-camera/shots:/data
+    # -- nothing on the sill persists --------------------------------------
+    # The only file this container ever writes is the 4K view-test JPEG, and
+    # its purpose is to be fetched: camera-viewer pulls it over HTTP and stores
+    # it on ryzen, which is the one place images live. A tmpfs says that out
+    # loud - no host directory to grow, nothing to back up, and a restart
+    # starts clean instead of leaving a stale `/viewtest/latest.jpg` behind.
+    tmpfs:
+      - /data:size=64m
     device_cgroup_rules:
       - "c 81:* rmw"
     # The camera nodes are root:video 0660; without this the container can see

@@ -85,3 +85,36 @@ def test_filename_is_utc_and_sorts(tmp_path):
 
 def test_latest_is_none_before_the_first_capture(tmp_path):
     assert latest(Config(data_dir=tmp_path)) is None
+
+
+def test_only_the_newest_captures_survive(tmp_path):
+    # /data is a 64 MB tmpfs and the frame is copied to the viewer right after,
+    # so five captures must not leave five files behind.
+    cfg = Config(data_dir=tmp_path)
+    stamps = [datetime(2026, 12, 12, 13, minute, tzinfo=UTC) for minute in range(5)]
+    for stamp in stamps:
+        capture_once(cfg, run=FakeV4L2(), now=lambda stamp=stamp: stamp)
+
+    files = sorted(cfg.viewtest_dir.glob("viewtest-*.jpg"))
+    assert [path.name for path in files] == [
+        "viewtest-20261212T130200Z.jpg",
+        "viewtest-20261212T130300Z.jpg",
+        "viewtest-20261212T130400Z.jpg",
+    ]
+    assert latest(cfg) == files[-1]
+
+
+def test_pruning_failure_does_not_fail_the_capture(tmp_path, monkeypatch):
+    # A frame that is already written and about to be fetched is worth more than
+    # a tidy directory: an unlink that raises must not turn into a 500.
+    cfg = Config(data_dir=tmp_path)
+    for minute in range(4):
+        stamp = datetime(2026, 12, 12, 13, minute, tzinfo=UTC)
+        capture_once(cfg, run=FakeV4L2(), now=lambda stamp=stamp: stamp)
+
+    def refuse(self, *args, **kwargs):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    result = capture_once(cfg, run=FakeV4L2(), now=lambda: datetime(2026, 12, 12, 14, 0, tzinfo=UTC))
+    assert result["name"] == "viewtest-20261212T140000Z.jpg"

@@ -31,7 +31,10 @@ SUPERVISE_INTERVAL_S = 1.0
 
 
 def _ensure_dirs(cfg: Config) -> None:
-    for directory in (cfg.data_dir, cfg.viewtest_dir, cfg.shots_dir):
+    # Two directories, and both are transient: `/data` is a tmpfs, and the view
+    # test's JPEG exists only long enough to be served once and copied to the
+    # viewer. Nothing else on this box writes a file.
+    for directory in (cfg.data_dir, cfg.viewtest_dir):
         try:
             directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
