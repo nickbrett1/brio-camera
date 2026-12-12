@@ -56,3 +56,6 @@ services:
       - "homepage.name=brio-camera"
       - "homepage.href=http://tiny:8080/"
       - "homepage.description=Brio on the window sill - live stream and 4K view test"
+      # Labels are the only icon source for a container homepage discovers by
+      # docker provider, so the tile is iconless without this line.
+      - "homepage.icon=mdi-cctv"
