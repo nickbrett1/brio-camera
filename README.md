@@ -1,6 +1,52 @@
 # brio-camera
 
-A brio-camera project generated with genproj
+The camera half of the window viewer: `ustreamer` plus a small stdlib status
+server, in one container, on the box with the Brio on it.
+
+## What this is
+
+Two processes in one image, because the 4K view test needs the device
+*exclusively* - splitting them across containers would mean handing one of them
+the Docker socket or `systemctl` over dbus.
+
+| Port | Owner | Serves |
+|---|---|---|
+| 8080 | `ustreamer` | `/stream` (MJPEG), `/snapshot` (one frame), `/state` (its own state) |
+| 8081 | `brio-health` | `/` (health JSON), `/healthz` (HEALTHCHECK), `POST /viewtest`, `/viewtest/latest.jpg` |
+
+`brio-health` is also the supervisor: it starts `ustreamer` as a child, restarts
+it 3 s after an unexpected exit, and for a view test it stops the child, runs the
+one-shot `v4l2-ctl` 3840x2160 capture, restores 1080p and starts it again. One
+`POST /viewtest` is the whole contract - the consumer never models the box's
+process state.
+
+The health JSON is what `ustreamer`'s `/state` cannot know:
+
+```json
+{"cpu_temp_c": 39.1, "load1": 0.07, "disk_free_gb": 213, "nic": "enxec1ac315bb98",
+ "nic_mbps": 1000, "camera_present": true, "brio_usb_speed": "5000M"}
+```
+
+`GET /` answers 200 even with no camera, because it is the diagnostics surface;
+`/healthz` answers 503 without one, so `docker ps` shows `unhealthy` instead of a
+container that looks fine and serves nothing.
+
+## Deploy
+
+At `/srv/docker/brio-camera/compose.yaml` on the host with the camera:
+
+```bash
+docker compose up -d
+```
+
+The compose file passes `/dev` through with a cgroup rule for the V4L2 major
+(`c 81:* rmw`) rather than pinning `/dev/video0`, so the container starts with
+the camera unplugged and survives a replug. `group_add: [video]` is required:
+the nodes are `root:video 0660`, and without it the camera is visible and
+unopenable. Watchtower picks the image up under `scope=nick`.
+
+Full design, measurements and the state of the view test:
+`projects/highway-traffic/camera-viewer-app.md` in the notes vault.
 
 ## Capabilities
 

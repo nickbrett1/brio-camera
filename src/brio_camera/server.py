@@ -1,0 +1,149 @@
+"""The stdlib HTTP face of brio-camera on :8081.
+
+Four endpoints, matching the contract in the design note §5 and the consumer
+in `camera-viewer/tiny.py`:
+
+| Route                   | Returns                                        |
+|-------------------------|------------------------------------------------|
+| `GET /`                 | the health JSON                                |
+| `GET /healthz`          | `ok`, or 503 when the camera is absent         |
+| `POST /viewtest`        | `{width, height, …}` after the one-shot capture |
+| `GET /viewtest/latest.jpg` | the most recent 4K frame                    |
+
+`GET /` deliberately answers 200 even with no camera: it is the diagnostics
+surface, and a 5xx there would hide the very fields that say why. `/healthz` is
+the Docker HEALTHCHECK and *does* fail without a camera, so `docker ps` shows
+`unhealthy` instead of a container that looks fine and serves nothing.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from . import health, viewtest
+from .config import Config
+from .supervisor import Supervisor, SupervisorBusy
+
+LOG = logging.getLogger(__name__)
+
+ALLOWED_METHODS = ("GET", "POST")
+
+
+class Deps:
+    """What the handler needs, injected so tests need no camera or child."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        supervisor: Supervisor,
+        *,
+        root: Path = Path("/"),
+        health_snapshot: Any = None,
+    ) -> None:
+        self.cfg = cfg
+        self.supervisor = supervisor
+        self.root = root
+        self.health_snapshot = health_snapshot or (lambda: health.snapshot(root, cfg.device))
+
+
+def make_handler(deps: Deps) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "brio-health/1.0"
+        protocol_version = "HTTP/1.1"
+
+        # -- plumbing ------------------------------------------------------
+
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+            LOG.debug("%s - %s", self.address_string(), fmt % args)
+
+        def _send(self, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None) -> None:
+            self.send_response(status)
+            self.send_header("content-type", content_type)
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "no-store")
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _json(self, status: int, payload: object) -> None:
+            self._send(status, json.dumps(payload).encode("utf-8"), "application/json")
+
+        def _error(self, status: int, message: str, **extra: object) -> None:
+            self._json(status, {"error": message, **extra})
+
+        # -- routes --------------------------------------------------------
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if path == "/":
+                return self._health()
+            if path == "/healthz":
+                return self._healthz()
+            if path in ("/viewtest/latest.jpg", "/viewtest/latest"):
+                return self._latest()
+            return self._error(HTTPStatus.NOT_FOUND, f"no such route: {path}")
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if path == "/viewtest":
+                return self._viewtest()
+            return self._error(HTTPStatus.NOT_FOUND, f"no such route: {path}")
+
+        # -- handlers ------------------------------------------------------
+
+        def _health(self) -> None:
+            try:
+                payload = deps.health_snapshot()
+            except Exception as exc:  # noqa: BLE001 - a broken sensor is not a dead server
+                LOG.exception("health snapshot failed")
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"health snapshot failed: {exc}")
+            payload = dict(payload)
+            payload.setdefault("cpu_temp_c", None)
+            # Extra keys are additive: the viewer reads the ones it knows and
+            # ignores the rest, and the process state is what tells an operator
+            # whether a missing stream is the camera or the streamer.
+            payload["ustreamer"] = deps.supervisor.status()
+            self._json(HTTPStatus.OK, payload)
+
+        def _healthz(self) -> None:
+            payload = deps.health_snapshot()
+            if payload.get("camera_present"):
+                self._send(HTTPStatus.OK, b"ok\n", "text/plain; charset=utf-8")
+            else:
+                self._send(HTTPStatus.SERVICE_UNAVAILABLE, b"camera absent\n", "text/plain; charset=utf-8")
+
+        def _latest(self) -> None:
+            path = viewtest.latest(deps.cfg)
+            if path is None:
+                return self._error(HTTPStatus.NOT_FOUND, "no view-test frame has been captured yet")
+            self._send(HTTPStatus.OK, path.read_bytes(), "image/jpeg")
+
+        def _viewtest(self) -> None:
+            try:
+                with deps.supervisor.exclusive():
+                    result = viewtest.capture_once(deps.cfg)
+            except SupervisorBusy as exc:
+                return self._error(HTTPStatus.CONFLICT, str(exc))
+            except viewtest.ViewTestError as exc:
+                LOG.warning("view test failed: %s", exc)
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc), detail=exc.detail or None)
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("view test crashed")
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"view test crashed: {exc}")
+            self._json(HTTPStatus.OK, result)
+
+    return Handler
+
+
+def serve_forever(cfg: Config, supervisor: Supervisor, *, root: Path = Path("/")) -> None:
+    httpd = ThreadingHTTPServer((cfg.health_host, cfg.health_port), make_handler(Deps(cfg, supervisor, root=root)))
+    LOG.info("health server listening on %s:%s", cfg.health_host, cfg.health_port)
+    httpd.serve_forever()

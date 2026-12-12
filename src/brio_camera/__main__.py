@@ -1,17 +1,85 @@
-"""Default module entry point (python -m brio_camera).
+"""Container entry point: `python -m brio_camera`.
 
-Override the container command via the genproj docker-container "command"
-configuration option (or "entrypoint") when your application needs a custom
-entry point.
+Order is the design:
+
+1. create the volume directories ustreamer's `--static` and the view test write
+   into, so a fresh named volume is never a crash;
+2. apply the focus/exposure lock (bounded wait for the device - see `tune`);
+3. start ustreamer as a child and supervise it;
+4. serve the health JSON and `/viewtest` on `:8081`.
+
+The process does not exit when the camera is absent. `tune` logs the failure and
+`/healthz` answers 503, which makes the container *unhealthy* without making it
+a crash loop - a container that cannot start is a container whose logs nobody
+reads, and the whole point of the health JSON is to say what is wrong.
 """
 
-import sys
+from __future__ import annotations
+
+import logging
+import signal
+import threading
+import time
+
+from . import server, tune
+from .config import Config
+from .supervisor import Supervisor
+
+LOG = logging.getLogger("brio_camera")
+
+SUPERVISE_INTERVAL_S = 1.0
+
+
+def _ensure_dirs(cfg: Config) -> None:
+    for directory in (cfg.data_dir, cfg.viewtest_dir, cfg.static_dir, cfg.shots_dir):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            LOG.warning("cannot create %s: %s", directory, exc)
+
+
+def _supervise(supervisor: Supervisor, stop: threading.Event) -> None:
+    while not stop.wait(SUPERVISE_INTERVAL_S):
+        try:
+            supervisor.reconcile()
+        except Exception:  # noqa: BLE001 - the loop must outlive any single step
+            LOG.exception("supervision step failed")
 
 
 def main() -> int:
-    print(f"{__package__} is installed and importable.", file=sys.stderr)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    cfg = Config.from_env()
+    _ensure_dirs(cfg)
+
+    report = tune.apply(cfg)
+    if report["applied"]:
+        LOG.info("camera tuned (focus=%s)", report["focus"])
+
+    supervisor = Supervisor(cfg.ustreamer_argv(), restart_delay_s=cfg.restart_delay_s)
+    supervisor.start()
+
+    stop = threading.Event()
+    worker = threading.Thread(target=_supervise, args=(supervisor, stop), name="supervisor", daemon=True)
+    worker.start()
+
+    def _shutdown(signum: int, _frame: object) -> None:
+        LOG.info("signal %s: stopping", signum)
+        stop.set()
+        supervisor.stop()
+        # The HTTP loop is a daemon thread; returning from main is the exit.
+        raise SystemExit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _shutdown)
+
+    try:
+        server.serve_forever(cfg, supervisor)
+    finally:
+        stop.set()
+        supervisor.stop()
+        time.sleep(0)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
