@@ -2,8 +2,8 @@
 
 Order is the design:
 
-1. create the volume directories ustreamer's `--static` and the view test write
-   into, so a fresh named volume is never a crash;
+1. create the volume directories the view test writes into, so a fresh named
+   volume is never a crash;
 2. apply the focus/exposure lock (bounded wait for the device - see `tune`);
 3. start ustreamer as a child and supervise it;
 4. serve the health JSON and `/viewtest` on `:8081`.
@@ -31,7 +31,7 @@ SUPERVISE_INTERVAL_S = 1.0
 
 
 def _ensure_dirs(cfg: Config) -> None:
-    for directory in (cfg.data_dir, cfg.viewtest_dir, cfg.static_dir, cfg.shots_dir):
+    for directory in (cfg.data_dir, cfg.viewtest_dir, cfg.shots_dir):
         try:
             directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:

@@ -93,10 +93,6 @@ class Config:
         return self.data_dir / "viewtest"
 
     @property
-    def static_dir(self) -> Path:
-        return self.data_dir / "static"
-
-    @property
     def shots_dir(self) -> Path:
         return self.data_dir / "shots"
 
@@ -107,6 +103,14 @@ class Config:
         nodes and `video2` is the 340x340 IR stream: an auto-picked device can
         land on the grey square. `--drop-same-frames 0` keeps identical frames
         because on a still road deduplication looks exactly like a hang.
+
+        No `--static`: it makes ustreamer serve the root page *only* from that
+        directory, and an empty directory means `/` answers "404 Not Found" -
+        which is what a homepage tile pointing at :8080/ then shows. Without the
+        flag, ustreamer serves its own embedded page, which is the "raw view when
+        the app is suspect" the design note asks for. The offline-fallback page
+        that `--static` was reserved for was never written; it belongs with the
+        viewer, which is the thing that can say *why* the camera is offline.
         """
         return [
             "ustreamer",
@@ -126,6 +130,4 @@ class Config:
             str(self.quality),
             "--drop-same-frames",
             "0",
-            "--static",
-            str(self.static_dir),
         ]

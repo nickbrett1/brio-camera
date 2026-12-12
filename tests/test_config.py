@@ -55,7 +55,10 @@ def test_ustreamer_argv_names_the_device_and_keeps_every_frame():
     # video2 is the 340x340 IR node, which is exactly why --device is explicit.
     assert "--drop-same-frames" in argv
     assert argv[argv.index("--drop-same-frames") + 1] == "0"
-    assert argv[argv.index("--static") + 1] == "/data/static"
+    # `--static` with an empty directory is what made `/` a 404 page; the
+    # embedded index is the honest default.
+    assert "--static" not in argv
+    assert "--format" in argv and argv[argv.index("--format") + 1] == "MJPEG"
 
 
 def test_derived_directories():
