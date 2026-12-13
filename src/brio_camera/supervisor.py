@@ -78,6 +78,25 @@ class Supervisor:
         self.started_at = self.clock()  # type: ignore[operator]
         return True
 
+    def restart(self, argv: list[str] | None = None) -> bool:
+        """Stop, optionally replace the command, and start again.
+
+        This is the resolution switch's mechanism, deliberately the same
+        stop/start the `exclusive()` section uses: ustreamer only reads
+        `--resolution` at startup, so a stop/start is the only honest way to
+        change it. Returns True when the new child was spawned.
+        """
+        with self._lock:
+            self._stop_locked()
+            if argv is not None:
+                self.argv = list(argv)
+            # An intentional restart is not a death to back off from.
+            self._next_start_at = 0.0
+            started = self._start_locked()
+            if started:
+                self.restarts += 1
+            return started
+
     def stop(self) -> None:
         """Terminate the child, escalating to SIGKILL after the grace period."""
         with self._lock:

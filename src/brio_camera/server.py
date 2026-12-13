@@ -9,6 +9,8 @@ in `camera-viewer/tiny.py`:
 | `GET /healthz`          | `ok`, or 503 when the camera is absent         |
 | `POST /viewtest`        | `{width, height, …}` after the one-shot capture |
 | `GET /viewtest/latest.jpg` | the most recent 4K frame                    |
+| `GET /resolution`       | what ustreamer is running at, plus `persisted` |
+| `POST /resolution`      | `{"mode": "hd" or "4k"}`: persist, restart, verify |
 
 `GET /` deliberately answers 200 even with no camera: it is the diagnostics
 surface, and a 5xx there would hide the very fields that say why. `/healthz` is
@@ -26,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from . import health, viewtest
+from . import health, resolution, viewtest
 from .config import Config
 from .supervisor import Supervisor, SupervisorBusy
 
@@ -45,11 +47,13 @@ class Deps:
         *,
         root: Path = Path("/"),
         health_snapshot: Any = None,
+        resolution_controller: Any = None,
     ) -> None:
         self.cfg = cfg
         self.supervisor = supervisor
         self.root = root
         self.health_snapshot = health_snapshot or (lambda: health.snapshot(root, cfg.device))
+        self.resolution = resolution_controller or resolution.ResolutionController(cfg, supervisor)
 
 
 def make_handler(deps: Deps) -> type[BaseHTTPRequestHandler]:
@@ -87,12 +91,16 @@ def make_handler(deps: Deps) -> type[BaseHTTPRequestHandler]:
                 return self._health()
             if path == "/healthz":
                 return self._healthz()
+            if path == "/resolution":
+                return self._resolution_get()
             if path in ("/viewtest/latest.jpg", "/viewtest/latest"):
                 return self._latest()
             return self._error(HTTPStatus.NOT_FOUND, f"no such route: {path}")
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            if path == "/resolution":
+                return self._resolution_post()
             if path == "/viewtest":
                 return self._viewtest()
             return self._error(HTTPStatus.NOT_FOUND, f"no such route: {path}")
@@ -119,6 +127,55 @@ def make_handler(deps: Deps) -> type[BaseHTTPRequestHandler]:
                 self._send(HTTPStatus.OK, b"ok\n", "text/plain; charset=utf-8")
             else:
                 self._send(HTTPStatus.SERVICE_UNAVAILABLE, b"camera absent\n", "text/plain; charset=utf-8")
+
+        def _read_json(self) -> object:
+            try:
+                length = int(self.headers.get("content-length") or 0)
+            except ValueError as exc:
+                raise ValueError("content-length is not a number") from exc
+            if length <= 0:
+                raise ValueError("an empty body is not valid JSON")
+            if length > 64 * 1024:
+                raise ValueError("body too large")
+            raw = self.rfile.read(length)
+            try:
+                return json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(f"body is not JSON: {exc}") from exc
+
+        def _resolution_get(self) -> None:
+            try:
+                payload = deps.resolution.describe()
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("resolution read failed")
+                return self._json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"detail": f"resolution read failed: {exc}"}
+                )
+            self._json(HTTPStatus.OK, payload)
+
+        def _resolution_post(self) -> None:
+            try:
+                body = self._read_json()
+            except ValueError as exc:
+                return self._json(HTTPStatus.BAD_REQUEST, {"detail": str(exc)})
+            if not isinstance(body, dict) or not isinstance(body.get("mode"), str):
+                return self._json(
+                    HTTPStatus.BAD_REQUEST, {"detail": 'expected a JSON object with {"mode": "hd"|"4k"}'}
+                )
+            mode = body["mode"].strip().lower()
+            try:
+                payload = deps.resolution.apply(mode)
+            except resolution.UnknownMode as exc:
+                return self._json(HTTPStatus.BAD_REQUEST, {"detail": str(exc)})
+            except resolution.ResolutionSwitchError as exc:
+                LOG.warning("resolution switch failed: %s", exc)
+                return self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"detail": str(exc), **exc.payload})
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("resolution switch crashed")
+                return self._json(
+                    HTTPStatus.SERVICE_UNAVAILABLE, {"detail": f"resolution switch crashed: {exc}"}
+                )
+            self._json(HTTPStatus.OK, payload)
 
         def _latest(self) -> None:
             path = viewtest.latest(deps.cfg)

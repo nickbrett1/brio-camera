@@ -21,8 +21,13 @@ services:
     # node does not, because the mapping is resolved once at create time.
     volumes:
       - /dev:/dev
-    # -- nothing on the sill persists --------------------------------------
-    # The only file this container ever writes is the 4K view-test JPEG, and
+      # -- the one thing that must survive a reboot --------------------------
+      # A few bytes naming the chosen resolution (hd/4k). `/data` is a tmpfs,
+      # so this needs its own host mount; without it the box boots at 1080p
+      # after every power cut, no matter what was set last.
+      - /srv/docker/brio-camera/state:/state
+    # -- nothing else on the sill persists ---------------------------------
+    # The only other file this container writes is the 4K view-test JPEG, and
     # its purpose is to be fetched: camera-viewer pulls it over HTTP and stores
     # it on ryzen, which is the one place images live. A tmpfs says that out
     # loud - no host directory to grow, nothing to back up, and a restart
@@ -48,6 +53,9 @@ services:
       STREAM_PORT: ${STREAM_PORT:-8080}
       HEALTH_PORT: ${HEALTH_PORT:-8081}
       STREAM_RESOLUTION: ${STREAM_RESOLUTION:-1920x1080}
+      # Persisted resolution state (a readable file here beats the env above
+      # at startup, so a switch survives a reboot).
+      STATE_DIR: ${STATE_DIR:-/state}
       STREAM_FPS: ${STREAM_FPS:-15}
       # Pin the focus measured by the first boot: the value is logged as
       # "pin it with BRIO_FOCUS=<n>" once autofocus settles, and only means

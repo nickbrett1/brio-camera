@@ -62,6 +62,9 @@ class Config:
     fps: int = 15
     quality: int = 80
     data_dir: Path = Path("/data")
+    # The one thing that must survive a reboot: a few bytes naming the
+    # resolution. `/data` is a tmpfs, so this is a separate host mount.
+    state_dir: Path = Path("/state")
     # The focus/exposure lock is a measured pair, not a guess: both stay unset
     # until the view test records them, and an unset value means "leave the
     # camera alone" rather than "write a default that happens to look right".
@@ -82,6 +85,7 @@ class Config:
             fps=_int("STREAM_FPS", 15),
             quality=_int("STREAM_QUALITY", 80),
             data_dir=Path(_text("DATA_DIR", "/data")),
+            state_dir=Path(_text("STATE_DIR", "/state")),
             focus=_optional_int("BRIO_FOCUS"),
             exposure=_text("BRIO_EXPOSURE", "aperture"),
             restart_delay_s=float(_int("RESTART_DELAY_S", 3)),
@@ -92,8 +96,11 @@ class Config:
     def viewtest_dir(self) -> Path:
         return self.data_dir / "viewtest"
 
+    @property
+    def resolution_file(self) -> Path:
+        return self.state_dir / "resolution.json"
 
-    def ustreamer_argv(self) -> list[str]:
+    def ustreamer_argv(self, resolution: str | None = None) -> list[str]:
         """The ustreamer command line, with every load-bearing flag named.
 
         `--device` is explicit because `video0` and `video2` are both capture
@@ -120,7 +127,7 @@ class Config:
             "--format",
             "MJPEG",
             "--resolution",
-            self.resolution,
+            resolution or self.resolution,
             "--desired-fps",
             str(self.fps),
             "--quality",

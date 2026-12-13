@@ -12,7 +12,7 @@ the Docker socket or `systemctl` over dbus.
 | Port | Owner | Serves |
 |---|---|---|
 | 8080 | `ustreamer` | `/stream` (MJPEG), `/snapshot` (one frame), `/state` (its own state) |
-| 8081 | `brio-health` | `/` (health JSON), `/healthz` (HEALTHCHECK), `POST /viewtest`, `/viewtest/latest.jpg` |
+| 8081 | `brio-health` | `/` (health JSON), `/healthz` (HEALTHCHECK), `POST /viewtest`, `/viewtest/latest.jpg`, `GET`/`POST /resolution` |
 
 `brio-health` is also the supervisor: it starts `ustreamer` as a child, restarts
 it 3 s after an unexpected exit, and for a view test it stops the child, runs the
@@ -31,6 +31,17 @@ The health JSON is what `ustreamer`'s `/state` cannot know:
 `/healthz` answers 503 without one, so `docker ps` shows `unhealthy` instead of a
 container that looks fine and serves nothing.
 
+### Resolution switch
+
+`GET /resolution` reports what ustreamer's own `/state` says (and `mode:
+"custom"` when it matches neither mode). `POST /resolution` with
+`{"mode": "hd"}` or `{"mode": "4k"}` writes the choice to
+`/state/resolution.json`, restarts ustreamer with `--resolution`, and polls
+`/state` until the new size is reported before answering 200. A switch that
+does not come back is a 503 that says what ustreamer is doing; a state file
+that cannot be written is reported as `"persisted": false`. The file lives on
+a host mount (below), so the choice survives a container recreate and a reboot.
+
 ## Deploy
 
 At `/srv/docker/brio-camera/compose.yaml` on the host with the camera:
@@ -45,12 +56,16 @@ the camera unplugged and survives a replug. `group_add: [video]` is required:
 the nodes are `root:video 0660`, and without it the camera is visible and
 unopenable. Watchtower picks the image up under `scope=nick`.
 
-**Nothing on this host persists.** `/data` is a 64 MB tmpfs. The only file the
-container ever writes is the 4K view-test JPEG, and its job is to be fetched:
-`camera-viewer` pulls it over HTTP and stores it on `ryzen`, which is the one
-place images live. The newest three captures are kept so `/viewtest/latest.jpg`
-answers between tests; a restart clears the mount, and the viewer's gallery is
-unaffected because its copy was already made.
+**Almost nothing on this host persists.** `/data` is a 64 MB tmpfs. The only
+image the container writes is the 4K view-test JPEG, and its job is to be
+fetched: `camera-viewer` pulls it over HTTP and stores it on `ryzen`, which is
+the one place images live. The newest three captures are kept so
+`/viewtest/latest.jpg` answers between tests; a restart clears the mount, and
+the viewer's gallery is unaffected because its copy was already made.
+
+The exception is the resolution choice: `/srv/docker/brio-camera/state` on the
+host is mounted at `/state`, and `resolution.json` there is read at startup.
+That is what makes a 4K switch survive a reboot.
 
 Full design, measurements and the state of the view test:
 `projects/highway-traffic/camera-viewer-app.md` in the notes vault.

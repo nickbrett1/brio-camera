@@ -20,8 +20,9 @@ import logging
 import signal
 import threading
 import time
+from dataclasses import replace
 
-from . import server, tune
+from . import resolution, server, tune
 from .config import Config
 from .supervisor import Supervisor
 
@@ -34,7 +35,7 @@ def _ensure_dirs(cfg: Config) -> None:
     # Two directories, and both are transient: `/data` is a tmpfs, and the view
     # test's JPEG exists only long enough to be served once and copied to the
     # viewer. Nothing else on this box writes a file.
-    for directory in (cfg.data_dir, cfg.viewtest_dir):
+    for directory in (cfg.data_dir, cfg.viewtest_dir, cfg.state_dir):
         try:
             directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -52,6 +53,11 @@ def _supervise(supervisor: Supervisor, stop: threading.Event) -> None:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     cfg = Config.from_env()
+    # The persisted choice wins over the environment: that is what "it sticks"
+    # means across a reboot. With no readable file the configured resolution
+    # (1920x1080 by default) is used.
+    cfg = replace(cfg, resolution=resolution.load_resolution(cfg))
+    LOG.info("streaming resolution: %s", cfg.resolution)
     _ensure_dirs(cfg)
 
     report = tune.apply(cfg)
