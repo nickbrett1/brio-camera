@@ -71,7 +71,49 @@ def test_a_death_is_restarted_only_after_the_delay(tmp_path):
     clock.now += 1.5
     assert sup.reconcile() is True
     assert len(started) == 2
-    assert sup.restarts == 2
+    assert sup.recoveries == 1, "the death is a recovery"
+    assert sup.switches == 0, "nothing was asked for"
+
+
+def test_the_first_start_is_not_a_recovery(tmp_path):
+    sup, _ = make_supervisor(tmp_path)
+    sup.reconcile()
+    assert (sup.recoveries, sup.switches) == (0, 0)
+
+
+def test_a_deliberate_restart_is_a_switch_not_a_recovery(tmp_path):
+    sup, started = make_supervisor(tmp_path)
+    sup.reconcile()
+    assert sup.restart(["ustreamer", "--resolution", "3840x2160"]) is True
+    assert len(started) == 2
+    assert sup.switches == 1
+    assert sup.recoveries == 0, "a requested switch is not a death"
+    assert sup.status()["restarts"] == 0
+    assert sup.status()["switches"] == 1
+
+
+def test_a_failed_deliberate_restart_is_not_counted(tmp_path):
+    attempts: list[str] = []
+
+    def popen(argv):
+        attempts.append(argv[0])
+        if len(attempts) > 1:
+            raise FileNotFoundError("ustreamer")
+
+        return FakeProcess()
+
+    sup = Supervisor(["ustreamer"], popen=popen, clock=Clock())
+    sup.reconcile()
+    assert sup.restart(["ustreamer"]) is False
+    assert (sup.recoveries, sup.switches) == (0, 0)
+
+
+def test_exclusive_counts_neither_restarts_nor_switches(tmp_path):
+    sup, _ = make_supervisor(tmp_path)
+    sup.reconcile()
+    with sup.exclusive():
+        pass
+    assert (sup.recoveries, sup.switches) == (0, 0)
 
 
 def test_missing_binary_backs_off_instead_of_spinning(tmp_path):
@@ -126,7 +168,24 @@ def test_status_reports_uptime_and_pid(tmp_path):
     sup.reconcile()
     clock.now += 12.5
     status = sup.status()
-    assert status == {"running": True, "pid": 4242, "uptime_s": 12.5, "restarts": 1}
+    assert status == {"running": True, "pid": 4242, "uptime_s": 12.5, "restarts": 0, "switches": 0}
+
+
+def test_status_carries_both_counters_as_ints(tmp_path):
+    clock = Clock()
+    sup, started = make_supervisor(tmp_path, clock=clock)
+    sup.reconcile()
+    sup.restart(["ustreamer", "--resolution", "3840x2160"])
+    started[1]._code = 1
+    sup.reconcile()
+    clock.now += 3.0
+    sup.reconcile()
+
+    status = sup.status()
+    assert status["restarts"] == 1
+    assert status["switches"] == 1
+    for key in ("restarts", "switches"):
+        assert type(status[key]) is int, f"{key} must be an int, never null"
 
 
 def test_stop_escalates_when_the_child_ignores_sigterm(tmp_path):

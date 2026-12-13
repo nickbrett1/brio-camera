@@ -32,7 +32,21 @@ class SupervisorBusy(RuntimeError):
 
 @dataclass
 class Supervisor:
-    """Runs one command, keeps it running, and steps aside on request."""
+    """Runs one command, keeps it running, and steps aside on request.
+
+    Two counters, never one, because the events they describe are opposites:
+
+    * `recoveries` - ustreamer died on its own and was brought back. This is a
+      fault (or the tail of one) and the only thing worth alarming on.
+    * `switches` - someone asked for a resolution change and the supervisor
+      deliberately stopped/started the child to honour it. Normal, requested
+      work that says nothing about the camera's health.
+
+    A counter that merges "you asked for this" with "this broke" cannot be
+    alarmed on: it rises steadily during perfectly healthy operation, so the
+    alarm is either noise or must be ignored. `exclusive()` (the view test's
+    stop/start) is a third deliberate kind and increments neither.
+    """
 
     argv: list[str]
     restart_delay_s: float = 3.0
@@ -40,7 +54,9 @@ class Supervisor:
     popen: object = None
     clock: object = None
     process: object = None
-    restarts: int = field(default=0, init=False)
+    recoveries: int = field(default=0, init=False)
+    switches: int = field(default=0, init=False)
+    _pending_recovery: bool = field(default=False, init=False, repr=False)
     started_at: float | None = field(default=None, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _next_start_at: float = field(default=0.0, init=False)
@@ -85,6 +101,10 @@ class Supervisor:
         stop/start the `exclusive()` section uses: ustreamer only reads
         `--resolution` at startup, so a stop/start is the only honest way to
         change it. Returns True when the new child was spawned.
+
+        A successful call counts as a `switch`, never a `recovery`: the child
+        did not die, it was replaced on request. The caller asked for this, so
+        it must not raise the crash-shaped alarm.
         """
         with self._lock:
             self._stop_locked()
@@ -94,7 +114,11 @@ class Supervisor:
             self._next_start_at = 0.0
             started = self._start_locked()
             if started:
-                self.restarts += 1
+                # A deliberate restart supersedes any death still waiting out
+                # its backoff: the child is up again, so there is nothing left
+                # for `reconcile()` to recover.
+                self._pending_recovery = False
+                self.switches += 1
             return started
 
     def stop(self) -> None:
@@ -128,6 +152,10 @@ class Supervisor:
         exited 200ms ago is marked down and scheduled, and the next pass after
         the delay starts it. Doing both here keeps the loop in `__main__` down
         to one call per second, and keeps the test suite to one method to drive.
+
+        A death is remembered across the backoff (`_pending_recovery`) so the
+        start that eventually follows it is counted exactly once, as a
+        `recovery`. The normal first start is not a recovery: nothing died.
         """
         if not self._lock.acquire(blocking=False):
             # An exclusive section owns the device; leave it alone.
@@ -139,13 +167,16 @@ class Supervisor:
                 self.process = None
                 self.started_at = None
                 self._next_start_at = self.clock() + self.restart_delay_s  # type: ignore[operator]
+                self._pending_recovery = True
             if self.process is not None and self.process.poll() is None:
                 return False
             if self.clock() < self._next_start_at:  # type: ignore[operator]
                 return False
             if not self._start_locked():
                 return False
-            self.restarts += 1
+            if self._pending_recovery:
+                self.recoveries += 1
+                self._pending_recovery = False
             return True
         finally:
             self._lock.release()
@@ -184,5 +215,10 @@ class Supervisor:
             "running": running,
             "pid": getattr(process, "pid", None) if running else None,
             "uptime_s": uptime,
-            "restarts": self.restarts,
+            # `restarts` is kept as the payload's name for the alarm-shaped
+            # number, now meaning unexpected recoveries only. Deliberate
+            # resolution switches ride beside it, so a consumer can show
+            # activity without mistaking it for a fault.
+            "restarts": self.recoveries,
+            "switches": self.switches,
         }

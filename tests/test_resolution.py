@@ -59,7 +59,7 @@ class StubSupervisor:
         self.on_restart = None
 
     def status(self) -> dict:
-        return {"running": self.running, "pid": 11 if self.running else None, "uptime_s": 1.0, "restarts": 0}
+        return {"running": self.running, "pid": 11 if self.running else None, "uptime_s": 1.0, "restarts": 0, "switches": 0}
 
     def restart(self, argv: list[str]) -> bool:
         self.restart_calls += 1

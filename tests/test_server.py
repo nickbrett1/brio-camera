@@ -8,6 +8,7 @@ side of the contract.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import urllib.error
 import urllib.request
@@ -35,16 +36,44 @@ class StubSupervisor:
         yield
 
     def status(self) -> dict:
-        return {"running": True, "pid": 11, "uptime_s": 4.0, "restarts": 1}
+        return {"running": True, "pid": 11, "uptime_s": 4.0, "restarts": 1, "switches": 2}
+
+
+class StubResolution:
+    """A `/resolution` controller that records calls and can refuse."""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.error = error
+        self.modes: list[str] = []
+
+    def apply(self, mode: str) -> dict:
+        from brio_camera import resolution
+
+        if self.error is not None:
+            raise self.error
+        if mode not in resolution.MODES:
+            raise resolution.UnknownMode(f"unknown mode {mode!r}; expected one of: hd, 4k")
+        self.modes.append(mode)
+        return {"mode": mode, "width": 3840, "height": 2160, "changed": True, "restarted": True}
 
 
 @pytest.fixture
 def serve(tmp_path):
     servers: list[ThreadingHTTPServer] = []
 
-    def start(cfg: Config, supervisor: StubSupervisor, payload: dict | None = None):
+    def start(
+        cfg: Config,
+        supervisor: StubSupervisor,
+        payload: dict | None = None,
+        resolution_controller: object | None = None,
+    ):
         data = payload if payload is not None else {"cpu_temp_c": 39.1, "camera_present": True}
-        deps = Deps(cfg, supervisor, health_snapshot=lambda: dict(data))
+        deps = Deps(
+            cfg,
+            supervisor,
+            health_snapshot=lambda: dict(data),
+            resolution_controller=resolution_controller,
+        )
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(deps))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         servers.append(httpd)
@@ -61,8 +90,9 @@ def get(url: str):
         return response.status, response.headers.get("content-type"), response.read()
 
 
-def post(url: str):
-    request = urllib.request.Request(url, method="POST")
+def post(url: str, body: object | None = None, headers: dict[str, str] | None = None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(url, data=data, method="POST", headers=headers or {})
     with urllib.request.urlopen(request, timeout=5) as response:
         return response.status, json.loads(response.read())
 
@@ -73,7 +103,13 @@ def test_root_is_the_health_json_plus_process_state(serve, tmp_path):
     payload = json.loads(body)
     assert status == 200
     assert payload["cpu_temp_c"] == 39.1
-    assert payload["ustreamer"] == {"running": True, "pid": 11, "uptime_s": 4.0, "restarts": 1}
+    assert payload["ustreamer"] == {
+        "running": True,
+        "pid": 11,
+        "uptime_s": 4.0,
+        "restarts": 1,
+        "switches": 2,
+    }
 
 
 def test_root_stays_200_without_a_camera_so_the_diagnostics_survive(serve, tmp_path):
@@ -147,6 +183,58 @@ def test_latest_jpg_serves_the_newest_frame(serve, tmp_path):
     base = serve(cfg, StubSupervisor())
     status, content_type, body = get(base + "/viewtest/latest.jpg")
     assert (status, content_type, body) == (200, "image/jpeg", b"\xff\xd8newer")
+
+
+def _log_text(caplog) -> str:
+    return "\n".join(record.getMessage() for record in caplog.records)
+
+
+def test_resolution_post_logs_the_caller_on_accept(serve, tmp_path, caplog):
+    controller = StubResolution()
+    base = serve(Config(data_dir=tmp_path), StubSupervisor(), resolution_controller=controller)
+    headers = {"User-Agent": "camera-viewer/1.2", "X-Forwarded-For": "203.0.113.7"}
+    with caplog.at_level(logging.INFO, logger="brio_camera.server"):
+        status, payload = post(base + "/resolution", {"mode": "4k"}, headers=headers)
+    assert status == 200
+    assert controller.modes == ["4k"]
+    text = _log_text(caplog)
+    assert "mode=4k" in text
+    assert "peer=127.0.0.1" in text, "the requesting peer must be attributable"
+    assert "203.0.113.7" in text, "a proxy chain must survive into the log"
+    assert "camera-viewer/1.2" in text, "the client name is the useful half"
+
+
+def test_resolution_post_logs_the_caller_on_refusal(serve, tmp_path, caplog):
+    controller = StubResolution()
+    base = serve(Config(data_dir=tmp_path), StubSupervisor(), resolution_controller=controller)
+    headers = {"User-Agent": "mystery-client/0.1", "X-Forwarded-For": "198.51.100.9"}
+    with caplog.at_level(logging.INFO, logger="brio_camera.server"):
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            post(base + "/resolution", {"mode": "8k", "token": "do-not-log-me"}, headers=headers)
+    assert exc.value.code == 400
+    text = _log_text(caplog)
+    assert "mode=8k" in text
+    assert "peer=127.0.0.1" in text
+    assert "198.51.100.9" in text
+    assert "mystery-client/0.1" in text
+    assert "do-not-log-me" not in text, "nothing beyond the mode is logged"
+
+
+def test_resolution_post_logs_the_caller_when_the_switch_fails(serve, tmp_path, caplog):
+    from brio_camera import resolution
+
+    error = resolution.ResolutionSwitchError(
+        "ustreamer did not start after the resolution change", payload={"observed": False}
+    )
+    controller = StubResolution(error=error)
+    base = serve(Config(data_dir=tmp_path), StubSupervisor(), resolution_controller=controller)
+    with caplog.at_level(logging.INFO, logger="brio_camera.server"):
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            post(base + "/resolution", {"mode": "4k"}, headers={"User-Agent": "viewer/9"})
+    assert exc.value.code == 503
+    text = _log_text(caplog)
+    assert "peer=127.0.0.1" in text and "viewer/9" in text
+    assert "mode=4k" in text
 
 
 def test_unknown_routes_are_404(serve, tmp_path):

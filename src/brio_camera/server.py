@@ -83,6 +83,25 @@ def make_handler(deps: Deps) -> type[BaseHTTPRequestHandler]:
         def _error(self, status: int, message: str, **extra: object) -> None:
             self._json(status, {"error": message, **extra})
 
+        def _caller(self) -> str:
+            """Who is asking, for the log: peer, proxy chain and client name.
+
+            A resolution switch used to log only `mode=4k`, which made a
+            mystery switch unattributable after the fact. These values are
+            caller-controlled, so CR/LF are folded and each is length-capped
+            before it reaches a log line - otherwise a `User-Agent` could forge
+            entries.
+            """
+
+            def clean(value: object, limit: int) -> str:
+                text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+                return text[:limit] or "-"
+
+            peer = clean(self.client_address[0] if self.client_address else None, 64)
+            forwarded = clean(self.headers.get("x-forwarded-for"), 200)
+            agent = clean(self.headers.get("user-agent"), 200)
+            return f"peer={peer} xff={forwarded} ua={agent}"
+
         # -- routes --------------------------------------------------------
 
         def do_GET(self) -> None:  # noqa: N802
@@ -154,27 +173,41 @@ def make_handler(deps: Deps) -> type[BaseHTTPRequestHandler]:
             self._json(HTTPStatus.OK, payload)
 
         def _resolution_post(self) -> None:
+            caller = self._caller()
             try:
                 body = self._read_json()
             except ValueError as exc:
+                LOG.warning("resolution request refused: mode=<unparsed> %s: %s", caller, exc)
                 return self._json(HTTPStatus.BAD_REQUEST, {"detail": str(exc)})
             if not isinstance(body, dict) or not isinstance(body.get("mode"), str):
+                LOG.warning("resolution request refused: mode=<missing> %s", caller)
                 return self._json(
                     HTTPStatus.BAD_REQUEST, {"detail": 'expected a JSON object with {"mode": "hd"|"4k"}'}
                 )
+            # Only the mode is ever logged: the body may carry anything else,
+            # and none of it belongs in a log line.
             mode = body["mode"].strip().lower()
+            LOG.info("resolution request: mode=%s %s", mode, caller)
             try:
                 payload = deps.resolution.apply(mode)
             except resolution.UnknownMode as exc:
+                LOG.warning("resolution request refused: mode=%s %s: %s", mode, caller, exc)
                 return self._json(HTTPStatus.BAD_REQUEST, {"detail": str(exc)})
             except resolution.ResolutionSwitchError as exc:
-                LOG.warning("resolution switch failed: %s", exc)
+                LOG.warning("resolution switch failed: mode=%s %s: %s", mode, caller, exc)
                 return self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"detail": str(exc), **exc.payload})
             except Exception as exc:  # noqa: BLE001
-                LOG.exception("resolution switch crashed")
+                LOG.exception("resolution switch crashed: mode=%s %s", mode, caller)
                 return self._json(
                     HTTPStatus.SERVICE_UNAVAILABLE, {"detail": f"resolution switch crashed: {exc}"}
                 )
+            LOG.info(
+                "resolution switch applied: mode=%s %s changed=%s restarted=%s",
+                mode,
+                caller,
+                payload.get("changed"),
+                payload.get("restarted"),
+            )
             self._json(HTTPStatus.OK, payload)
 
         def _latest(self) -> None:

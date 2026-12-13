@@ -31,6 +31,30 @@ The health JSON is what `ustreamer`'s `/state` cannot know:
 `/healthz` answers 503 without one, so `docker ps` shows `unhealthy` instead of a
 container that looks fine and serves nothing.
 
+### The `ustreamer` block
+
+`GET /` (and `GET /resolution`, and the switch response) also carries the
+supervisor's view of the child process:
+
+```json
+"ustreamer": {"running": true, "pid": 2754, "uptime_s": 26.5, "restarts": 0, "switches": 6}
+```
+
+| Field | Meaning |
+|---|---|
+| `running` | the child is alive right now |
+| `pid` | its pid while running, else `null` |
+| `uptime_s` | seconds since the current child started, else `null` |
+| `restarts` | **unexpected recoveries only**: ustreamer died on its own and was brought back. This is the alarm-shaped number. |
+| `switches` | deliberate resolution switches: a `POST /resolution` that stopped/started the child on request. Normal work; never a health signal. |
+
+Both counters are always present and are integers (never `null`). They are
+separate because the previous single counter merged "you asked for this" with
+"this broke": every hd↔4k flip cost two increments, so the health strip lit
+amber during perfectly healthy use and the number could not be alarmed on. A
+view test's stop/start (`exclusive()`) counts as neither. Consumers should
+treat a missing `switches` as 0 so an older brio still renders.
+
 ### Resolution switch
 
 `GET /resolution` reports what ustreamer's own `/state` says (and `mode:
